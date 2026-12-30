@@ -56,11 +56,16 @@ impl Default for Agc {
 impl Agc {
     /// Raises `frame` in place; returns the gain it ended on, in dB.
     pub fn apply(&mut self, frame: &mut Frame) -> f32 {
+        self.apply_adapting(frame, true)
+    }
+    /// `adapt` false freezes the learned gain (echo path: the far end
+    /// is talking, so what looks like speech may be echo residual).
+    pub fn apply_adapting(&mut self, frame: &mut Frame, adapt: bool) -> f32 {
         let level = crate::activity::level_db(frame);
         self.floor_db = level.min(self.floor_db + FLOOR_RISE_DB);
         let voice = level > QUIETEST_SPEECH_DB && level > self.floor_db + SPEECH_ABOVE_FLOOR_DB && voiced(frame);
         self.voiced_frames = if voice { self.voiced_frames.saturating_add(1) } else { 0 };
-        if self.voiced_frames >= VOICED_FRAMES {
+        if adapt && self.voiced_frames >= VOICED_FRAMES {
             let speech = self.speech_db.map_or(level, |speech| speech + (level - speech) * 0.05);
             self.speech_db = Some(speech);
             let step = if self.speech_frames < START_FRAMES { START_DB } else { RISE_DB };

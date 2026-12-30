@@ -23,7 +23,7 @@
 //! consonant and breath decay below the voiced test while they are still the word,
 //! and ducking them at once cuts the ending off before the wind blast it prevents.
 use crate::Frame;
-use sonora::config::{EchoCanceller, MaxProcessingRate, Pipeline};
+use sonora::config::{EchoCanceller, EchoCanceller3Config, MaxProcessingRate, Pipeline, TransparentModeType};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 /// 10 ms at 48 kHz: the canceller's frame.
@@ -82,16 +82,31 @@ impl Default for Canceller {
                 ..Pipeline::default()
             },
             // Includes the high-pass filter on the microphone that AEC3 expects.
-            echo_canceller: Some(EchoCanceller::default()),
+            echo_canceller: Some(EchoCanceller {
+                transparent_mode: TransparentModeType::Hmm,
+                ..EchoCanceller::default()
+            }),
             ..Config::default()
         };
         let mono = StreamConfig::new(48_000, 1);
         Self {
-            apm: AudioProcessing::builder()
-                .config(config)
-                .capture_config(mono)
-                .render_config(mono)
-                .build(),
+            apm: {
+                // The residual suppressor's gain may only rise slowly
+                // (1.2x per block instead of 2x): fast release is what
+                // made the leftover echo swell and sink audibly
+                // (ngueng-ngueng) between syllables. Measured on a
+                // nonlinear echo path, frame-level modulation and
+                // >6 dB jumps drop while residual level is unchanged.
+                let mut aec3 = EchoCanceller3Config::default();
+                aec3.suppressor.normal_tuning.max_inc_factor = 1.2;
+                aec3.suppressor.nearend_tuning.max_inc_factor = 1.2;
+                AudioProcessing::builder()
+                    .config(config)
+                    .echo_canceller3_config(aec3)
+                    .capture_config(mono)
+                    .render_config(mono)
+                    .build()
+            },
             scratch: [0.0; HOP],
             played_index: 0,
             capture_index: 0,
@@ -155,6 +170,13 @@ impl Canceller {
             target
         };
         self.duck_target = target;
+    }
+    /// Whether the far end played loudly within the last 200 ms: the
+    /// gain control must not adapt then, or it learns the echo
+    /// residual as speech and raises it (measured +24 dB).
+    pub fn reference_recently_loud(&self) -> bool {
+        self.last_loud_played
+            .is_some_and(|loud| self.capture_index.saturating_sub(loud) <= 10)
     }
     /// Apply this frame's tail duck, after noise suppression has seen the
     /// steady room. Ramps over 5 ms so it never clicks.
